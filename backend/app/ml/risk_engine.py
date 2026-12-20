@@ -57,6 +57,10 @@ FEATURE_NAMES = [
     "category_diversity",      # number of unique categories
 ]
 
+# How sharply the anomaly score rises as a user crosses the Isolation Forest threshold.
+# 20 gives normal training users a mean of about 0.12 and risky ones about 0.76.
+ANOMALY_STEEPNESS = 20.0
+
 
 class RiskEngine:
     """
@@ -173,7 +177,6 @@ class RiskEngine:
                 learning_rate=0.05,
                 subsample=0.8,
                 colsample_bytree=0.8,
-                use_label_encoder=False,
                 eval_metric="logloss",
                 random_state=42,
             )
@@ -260,10 +263,13 @@ class RiskEngine:
         features_scaled = self.scaler.transform(features)
 
         # ── Anomaly Score (Isolation Forest) ─────────────────────────────────
-        # Returns -1 (anomaly) or 1 (normal); score_samples gives raw scores
-        iso_score = self.isolation_forest.score_samples(features_scaled)[0]
-        # Normalize to [0, 1]: lower isolation score = more anomalous
-        anomaly_score = float(np.clip((0.5 - iso_score) / 0.5, 0, 1))
+        # decision_function = score_samples - offset_: 0 is the model's own anomaly threshold,
+        # positive = normal, negative = anomalous (typically between -0.2 and +0.2).
+        # A logistic curve maps it to [0, 1]: exactly at the threshold -> 0.5.
+        # (score_samples alone is always negative, about -0.7 to -0.35, so the old
+        #  formula (0.5 - score) / 0.5 clipped every user to 1.0.)
+        decision = float(self.isolation_forest.decision_function(features_scaled)[0])
+        anomaly_score = float(1.0 / (1.0 + np.exp(ANOMALY_STEEPNESS * decision)))
 
         # ── Manipulation Probability (XGBoost) ────────────────────────────────
         proba = self.xgb_model.predict_proba(features_scaled)[0]
@@ -349,7 +355,16 @@ class RiskEngine:
         shap_dict = {}
 
         try:
-            if SHAP_AVAILABLE and self.xgb_model is not None:
+            if XGBOOST_AVAILABLE and isinstance(self.xgb_model, xgb.XGBClassifier):
+                # XGBoost computes exact TreeSHAP values itself (pred_contribs), so the heavy
+                # `shap` package is not needed. Each value is that feature's push on this user's
+                # risk, in log-odds; the last column is the baseline and is dropped.
+                contribs = self.xgb_model.get_booster().predict(
+                    xgb.DMatrix(features_scaled), pred_contribs=True
+                )[0]
+                for i, name in enumerate(FEATURE_NAMES):
+                    shap_dict[name] = round(float(contribs[i]), 4)
+            elif SHAP_AVAILABLE and self.xgb_model is not None:
                 explainer = shap.TreeExplainer(self.xgb_model)
                 shap_vals = explainer.shap_values(features_scaled)
                 # For binary classification, shap_vals may be 2D
